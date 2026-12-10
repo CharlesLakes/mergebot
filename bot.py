@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
+from datetime import datetime, timezone
+from typing import Callable, Dict, List, Optional, Sequence
 
 import comments as render
 from approvals import (OwnershipEvaluator, OwnershipReport, approvers_of,
@@ -45,6 +47,15 @@ ACTION_MERGED = "merged"
 ACTION_WAITING = "waiting"
 ACTION_SKIPPED = "skipped"
 ACTION_FAILED = "failed"
+#: Handed to Bitbucket's merge queue, which merges it on its own if the tests
+#: pass on top of the destination branch.
+ACTION_QUEUED = "queued"
+
+#: task-status values that mean "the queue is still working on it".
+QUEUE_PENDING = ("PENDING", "IN_PROGRESS", "QUEUED")
+QUEUE_SUCCESS = "SUCCESS"
+
+_FRACTION_RE = re.compile(r"\.(\d+)(?=[+-]\d{2}:?\d{2}$|$)")
 
 
 @dataclass
@@ -126,9 +137,11 @@ class Decision:
 
 
 class Automerge:
-    def __init__(self, config: Config, client: BitbucketClient) -> None:
+    def __init__(self, config: Config, client: BitbucketClient,
+                 clock: Optional[Callable[[], datetime]] = None) -> None:
         self.config = config
         self.client = client
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._owners_cache: Dict[str, OwnershipEvaluator] = {}
 
     # -- entry points -----------------------------------------------------
@@ -283,10 +296,33 @@ class Automerge:
             decision.blockers = [moved]
             return decision
 
+        head = _head_of(pull_request)
+        if journal.has(render.queue_key(render.KEY_QUEUE_REJECTED, head)):
+            # The queue already turned this commit down. Asking again would
+            # re-queue it every pass, forever: wait for a new commit instead.
+            # Waiting, not failed: nothing is broken, a person has to act.
+            decision.action = ACTION_WAITING
+            decision.blockers = ["the merge queue rejected commit {}; waiting for a new "
+                                 "commit".format(head[:12])]
+            decision.comments_posted = list(journal.posted)
+            return decision
+        if journal.has(render.queue_key(render.KEY_QUEUED, head)):
+            return self._follow_queue(pull_request, journal, decision, head)
+        return self._call_merge(pull_request, journal, decision, head, retry=False)
+
+    def _call_merge(self, pull_request: Dict, journal: CommentJournal,
+                    decision: Decision, head: str, retry: bool) -> Decision:
+        """Call Bitbucket's merge once and record what came back.
+
+        `retry` is True when the commit was already queued and the bot lost
+        track of it; then a new status link replaces the one in the comment.
+        """
         message = merge_message(pull_request, decision.report)
-        LOG.info("merging PR #%s into %s", decision.pr_id, decision.facts.target.branch)
+        branch = decision.facts.target.branch
+        LOG.info("merging PR #%s into %s%s", decision.pr_id, branch,
+                 " (retry: queue status unknown)" if retry else "")
         try:
-            self.client.merge_pull_request(
+            result = self.client.merge_pull_request(
                 pull_request["id"], message=message,
                 strategy=self.config.merge.strategy,
                 close_source_branch=self.config.merge.close_source_branch)
@@ -294,16 +330,87 @@ class Automerge:
             decision.action = ACTION_FAILED
             decision.blockers = ["merge refused by Bitbucket: {}".format(error)]
             if self.config.comments.on_failure:
-                journal.post_once("merge-failed:{}".format(
-                    ((pull_request.get("source") or {}).get("commit") or {}).get("hash", "")[:12]),
-                    render.render_failure(str(error)))
+                journal.post_once("merge-failed:{}".format(head[:12]),
+                                  render.render_failure(str(error)))
             decision.comments_posted = list(journal.posted)
             return decision
 
+        if result is not None and result.queued:
+            LOG.info("PR #%s is in the merge queue (%s)", decision.pr_id,
+                     result.status_url or "no status link")
+            decision.action = ACTION_QUEUED
+            decision.blockers = ["in the merge queue"]
+            key = render.queue_key(render.KEY_QUEUED, head)
+            text = render.render_queued(branch, result.status_url)
+            if retry:
+                journal.upsert(key, text)
+            else:
+                journal.post_once(key, text)
+            decision.comments_posted = list(journal.posted)
+            return decision
+
+        return self._merged(pull_request, journal, decision)
+
+    def _merged(self, pull_request: Dict, journal: CommentJournal,
+                decision: Decision) -> Decision:
         decision.action = ACTION_MERGED
+        decision.blockers = []
         if self.config.comments.on_merge:
             journal.post_once(render.KEY_MERGED,
                               render.render_merged(pull_request, decision.facts))
+        decision.comments_posted = list(journal.posted)
+        return decision
+
+    def _follow_queue(self, pull_request: Dict, journal: CommentJournal,
+                      decision: Decision, head: str) -> Decision:
+        """The commit is already in the merge queue: read how it is going.
+
+        Only a status the queue itself reports ends the wait. Anything the bot
+        cannot read (no link, a link that is not this pull request's, an HTTP
+        error, a body that is not JSON) is "unknown" and keeps it queued; if it
+        stays unknown past `queue_stale_hours`, merge is called once more for
+        this commit to get a fresh status link.
+        """
+        comment = journal.get(render.queue_key(render.KEY_QUEUED, head))
+        status_url = render.queue_status_url(comment.raw if comment else "")
+        if status_url and not status_url.startswith(self.client.task_status_prefix(decision.pr_id)):
+            LOG.warning("PR #%s: ignoring a queue status link that is not this pull "
+                        "request's: %s", decision.pr_id, status_url)
+            status_url = None
+
+        state: Optional[str] = None
+        status: object = None
+        if status_url:
+            try:
+                status = self.client.get_merge_task_status(status_url)
+            except BitbucketError as error:
+                LOG.warning("PR #%s: merge queue status unavailable: %s", decision.pr_id, error)
+            if isinstance(status, dict) and status.get("task_status") is not None:
+                state = str(status.get("task_status")).upper()
+
+        if state == QUEUE_SUCCESS:
+            return self._merged(pull_request, journal, decision)
+        if state and state not in QUEUE_PENDING:
+            reason = "task_status {}: {}".format(state, status)
+            LOG.info("PR #%s rejected by the merge queue: %s", decision.pr_id, reason)
+            decision.action = ACTION_WAITING
+            decision.blockers = ["rejected by the merge queue: {}".format(reason)]
+            journal.post_once(render.queue_key(render.KEY_QUEUE_REJECTED, head),
+                              render.render_queue_rejected(reason))
+            decision.comments_posted = list(journal.posted)
+            return decision
+
+        decision.action = ACTION_QUEUED
+        decision.blockers = ["in the merge queue"]
+        hours = self.config.merge.queue_stale_hours
+        since = _parse_time(comment.created_on if comment else None)
+        if hours and since and (self.clock() - since).total_seconds() > hours * 3600:
+            journal.post_once(render.queue_key(render.KEY_QUEUE_STALE, head),
+                              render.render_queue_stale(hours))
+            retried = render.queue_key(render.KEY_QUEUE_RETRIED, head)
+            if state is None and not journal.has(retried):
+                journal.post_once(retried, render.render_queue_retry())
+                return self._call_merge(pull_request, journal, decision, head, retry=True)
         decision.comments_posted = list(journal.posted)
         return decision
 
@@ -399,6 +506,28 @@ def merge_message(pull_request: Dict, report: Optional[OwnershipReport]) -> str:
         lines.append("")
         lines += ["Approved-by: {}".format(name) for name in names]
     return "\n".join(lines)
+
+
+def _parse_time(value: Optional[str]) -> Optional[datetime]:
+    """Bitbucket timestamps (`2026-12-10T12:00:00.123456+00:00`).
+
+    Bitbucket does not always send six decimals, and Python before 3.11 only
+    accepts exactly three or six: the fraction is padded or cut to six first.
+    """
+    if not value:
+        return None
+    text = value.strip().replace("Z", "+00:00")
+    text = _FRACTION_RE.sub(lambda match: "." + match.group(1)[:6].ljust(6, "0"), text)
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        LOG.warning("could not read the timestamp %r", value)
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _head_of(pull_request: Dict) -> str:
+    return ((pull_request.get("source") or {}).get("commit") or {}).get("hash") or ""
 
 
 def _read_local(root: str, path: str) -> str:

@@ -41,6 +41,16 @@ MARKER_VERSION = "v1"
 KEY_STATUS = "status"
 KEY_PIPELINE = "pipeline-green"
 KEY_MERGED = "merged"
+#: Merge queue, per commit (the first 12 characters of the head): the same
+#: commit is queued once, and once rejected it is not queued again.
+KEY_QUEUED = "queued"
+KEY_QUEUE_REJECTED = "queue-rejected"
+KEY_QUEUE_STALE = "queue-stale"
+KEY_QUEUE_RETRIED = "queue-retried"
+
+#: Where the queued comment keeps the task-status link, so the next pass can
+#: follow the queue without any storage of its own.
+_QUEUE_URL_RE = re.compile(r"<!--\s*queue-status-url:\s*(\S+)\s*-->")
 
 #: Spanish wording for each reason a requirement is open. The English version
 #: in `approvals.py` is the one used by the logs and by `check`; this one is
@@ -73,6 +83,7 @@ class ExistingComment:
     id: int
     key: Optional[str]
     raw: str
+    created_on: Optional[str] = None
 
 
 class CommentJournal:
@@ -99,10 +110,14 @@ class CommentJournal:
             found = self._marker_re.search(raw)
             key = found.group(1) if found else None
             if key:
-                self._by_key[key] = ExistingComment(id=comment["id"], key=key, raw=raw)
+                self._by_key[key] = ExistingComment(id=comment["id"], key=key, raw=raw,
+                                                    created_on=comment.get("created_on"))
 
     def has(self, key: str) -> bool:
         return key in self._by_key
+
+    def get(self, key: str) -> Optional[ExistingComment]:
+        return self._by_key.get(key)
 
     def post_once(self, key: str, body: str) -> bool:
         """Write the comment unless one with the same key is already there."""
@@ -323,6 +338,43 @@ def render_merged(pull_request: Dict, facts) -> str:
                          "destino (lo que trae ya se revisó al entrar a `develop`)")
         lines.append("- Aprobado por: {}".format(names))
     return "\n".join(lines)
+
+
+def queue_key(kind: str, commit: str) -> str:
+    return "{}:{}".format(kind, (commit or "")[:12])
+
+
+def queue_status_url(text: str) -> Optional[str]:
+    found = _QUEUE_URL_RE.search(text or "")
+    return found.group(1) if found else None
+
+
+def render_queued(branch: str, status_url: Optional[str]) -> str:
+    lines = ["**En la fila de merge.** Se cumplieron todos los requisitos y el pull request "
+             "entró a la fila de `{}`: Bitbucket corre los tests sobre lo que ya está en la "
+             "rama más este cambio, y si pasan lo mergea solo.".format(branch)]
+    if status_url:
+        lines += ["", "<!-- queue-status-url: {} -->".format(status_url)]
+    return "\n".join(lines)
+
+
+def render_queue_rejected(reason: str) -> str:
+    return ("**La fila de merge rechazó este pull request.** Los tests no pasaron sumados a lo "
+            "que ya está en la rama de destino, o la fila no pudo mergearlo:\n\n```\n{}\n```\n\n"
+            "No lo vuelvo a encolar con este commit. Corrige y sube un commit nuevo: con el commit "
+            "nuevo lo intento otra vez.".format(reason))
+
+
+def render_queue_retry() -> str:
+    return ("**Vuelvo a pedir el merge una vez.** No pude leer el estado de la fila de merge "
+            "(sin enlace, o el enlace ya no responde): si el pull request sigue en la fila, "
+            "Bitbucket me da el enlace nuevo; si salió de ella, vuelve a entrar.")
+
+
+def render_queue_stale(hours: float) -> str:
+    return ("**Sigue en la fila de merge después de {:g} horas.** Puede que la fila esté detenida "
+            "o que el enlace de estado ya no responda. Revisa la fila de merge del repositorio "
+            "(Repository settings → Merge queues).".format(hours))
 
 
 def render_failure(reason: str) -> str:

@@ -238,6 +238,10 @@ As a Bitbucket scheduled pipeline, by adding a `custom:` entry to the merged rep
 | **Estado del automerge** | A single checklist, **edited in place** on every pass. It is the current state, not a log. |
 | **Mergeado en `<rama>`** | On merge, with a summary of what was satisfied. |
 | **El automerge falló** | When everything was satisfied but Bitbucket refused the merge (conflict, branch restriction). |
+| **En la fila de merge** | With a merge queue on the destination branch: the merge call only queued the pull request (HTTP 202). Once per commit. |
+| **La fila de merge rechazó este pull request** | The queue dropped it (tests failed on top of the destination branch). Once per commit; that commit is **not queued again**, a new commit is. |
+| **Sigue en la fila de merge después de N horas** | Still queued after `merge.queue_stale_hours` (default 6). Once per commit. |
+| **Vuelvo a pedir el merge una vez** | Past `queue_stale_hours` the queue status still could not be read (no link, or it stopped answering): merge is called once more for that commit to get a fresh link. Once per commit. |
 
 Every comment carries an invisible marker at the end (`<!-- automerge:v1 key=... -->`, where
 `automerge` is `bot.marker` in the configuration) and that is what keeps the bot from repeating
@@ -245,6 +249,31 @@ itself: before writing it reads what it already said and
 skips whatever is there. Requirement comments are written **once**; the live state — including
 a requirement that stopped being met because somebody withdrew an approval — is always in the
 checklist.
+
+### With a merge queue
+
+When the destination branch has a Bitbucket merge queue, `POST .../merge` does not merge: it
+puts the pull request in the queue and answers **202** with a task-status link (usually in
+`Location`, with an empty body). The queue then tests the pull request on top of the branch and
+merges it itself, or drops it. The bot follows it per commit, with its comments as memory:
+
+- 202 → comment *En la fila de merge* (the link is kept, hidden, in that comment);
+- later passes on the same commit do not call merge again: they read the task-status;
+  `SUCCESS` → *Mergeado*, still pending → nothing (or the stale warning), any other status
+  the queue reports → *La fila de merge rechazó…* and the pull request is left **waiting**
+  (not failed) for a new commit;
+- the link is only followed if it is this pull request's own task-status URL
+  (`.../pullrequests/<id>/merge/task-status/`); anything else is ignored;
+- a status the bot cannot read (no link, HTTP error, a body that is not JSON) is **unknown**,
+  never a rejection: the pull request stays queued, and if it is still unknown after
+  `queue_stale_hours`, merge is called **once** more for that commit to get a fresh link;
+- a rejected commit is left alone, so an open and still green pull request is not re-queued
+  every pass; a new commit starts over.
+
+Known limitation: the bot trusts any comment carrying its marker, whoever wrote it. Checking
+the comment's author against the bot account is a pending improvement.
+
+Without a queue nothing changes: 200 is a merge, as before.
 
 ## 7. Configuration
 
@@ -306,6 +335,7 @@ rejects keys it does not know.
 | `bitbucket.py` | Minimal REST v2 client, with retries and pagination. |
 | `config.py` | Loading and validation of `automerge.yaml` and of the credentials. |
 | `env.py` | Dependency-free `.env` reader. |
+| `tests/` | `python3 -m unittest discover -s tests` (no extra dependencies). |
 
 ## 10. TODO — running on Forgejo, GitLab or GitHub
 

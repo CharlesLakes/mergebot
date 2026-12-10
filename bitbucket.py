@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import quote
 
@@ -21,6 +22,22 @@ LOG = logging.getLogger("automerge.bitbucket")
 #: states that mean "still going": anything that is not SUCCESSFUL blocks.
 PIPELINE_SUCCESS = "SUCCESSFUL"
 PIPELINE_FAILED = ("FAILED", "ERROR", "STOPPED", "EXPIRED", "SKIPPED")
+
+
+@dataclass
+class MergeResult:
+    """What the merge endpoint answered.
+
+    Without a merge queue it merges and answers 200. With a merge queue on the
+    destination branch it only puts the pull request in the queue and answers
+    202, often with an empty body and the task-status link in `Location`.
+    """
+
+    merged: bool = False
+    queued: bool = False
+    #: Where the queue reports progress (task-status), when Bitbucket gave one.
+    status_url: Optional[str] = None
+    payload: Any = None
 
 
 class BitbucketError(Exception):
@@ -200,8 +217,29 @@ class BitbucketClient:
             "merge_strategy": strategy,
             "close_source_branch": close_source_branch,
         }
-        return self.request("POST", "{}/pullrequests/{}/merge".format(self.repo_path, pr_id),
-                            json=body).json()
+        response = self.request("POST", "{}/pullrequests/{}/merge".format(self.repo_path, pr_id),
+                                json=body)
+        payload = _json_or_none(response)
+        if response.status_code == 202:
+            return MergeResult(queued=True, status_url=_task_status_link(response, payload),
+                               payload=payload)
+        return MergeResult(merged=True, payload=payload)
+
+    def task_status_prefix(self, pr_id: int) -> str:
+        """The only place a queued merge of `pr_id` may be followed from.
+
+        The link is read back from a pull request comment, which anybody can
+        write: calling it only when it starts with this prefix keeps the
+        authenticated session from ever being sent somewhere else.
+        """
+        return "{}{}/pullrequests/{}/merge/task-status/".format(
+            self.base_url, self.repo_path, pr_id)
+
+    def get_merge_task_status(self, url: str) -> Optional[Dict]:
+        """Progress of a queued merge (`{"task_status": "PENDING" | "SUCCESS" | ...}`),
+        or None when the answer is not JSON."""
+        payload = _json_or_none(self.request("GET", url))
+        return payload if isinstance(payload, dict) else None
 
     # -- pipelines --------------------------------------------------------
 
@@ -266,6 +304,20 @@ def same_commit(left: Optional[str], right: Optional[str]) -> bool:
     left, right = left.strip().lower(), right.strip().lower()
     shorter, longer = sorted((left, right), key=len)
     return len(shorter) >= 7 and longer.startswith(shorter)
+
+
+def _task_status_link(response: requests.Response, payload: Any) -> Optional[str]:
+    """The task-status link of a 202: `Location`, or a link in the body that
+    really is a task-status (`links.self` of a pull request is not)."""
+    location = (getattr(response, "headers", None) or {}).get("Location")
+    if location:
+        return location
+    links = payload.get("links") if isinstance(payload, dict) else None
+    for link in (links or {}).values():
+        href = (link or {}).get("href") if isinstance(link, dict) else None
+        if href and "/task-status/" in href:
+            return href
+    return None
 
 
 def _json_or_none(response: requests.Response) -> Any:
