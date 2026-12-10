@@ -20,7 +20,7 @@ from typing import List, Optional, Sequence
 
 from approvals import OPEN_REASON_TEXT
 from bitbucket import BitbucketClient, BitbucketError
-from bot import ACTION_FAILED, ACTION_MERGED, Decision, Automerge
+from bot import ACTION_FAILED, ACTION_MERGED, ACTION_QUEUED, Decision, Automerge
 from config import DEFAULT_CONFIG_NAME, Config, ConfigError
 from env import load_env_file
 
@@ -192,7 +192,9 @@ def _report(decisions: List[Decision], verbose: bool) -> None:
         if decision.pipeline:
             print("  pipeline: {} — {}".format(decision.pipeline.state, decision.pipeline.detail))
     merged = [decision for decision in decisions if decision.action == ACTION_MERGED]
-    print("\n{} pull request(s) evaluated, {} merged.".format(len(decisions), len(merged)))
+    queued = [decision for decision in decisions if decision.action == ACTION_QUEUED]
+    print("\n{} pull request(s) evaluated, {} merged, {} in the merge queue.".format(
+        len(decisions), len(merged), len(queued)))
 
 
 if __name__ == "__main__":  # pragma: no cover

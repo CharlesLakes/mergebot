@@ -101,6 +101,9 @@ merge:
   # history, like the merges already in the repository.
   strategy: merge_commit
   close_source_branch: true
+  # With a merge queue on the destination branch the merge only queues the pull
+  # request; after this many hours still queued, warn once on it.
+  queue_stale_hours: 6
 
 comments:
   per_requirement: true    # one comment the first time each requirement is met

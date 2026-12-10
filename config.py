@@ -165,6 +165,9 @@ class MergeConfig:
     #: merges (`Merged in <branch> (pull request #NNN)`).
     strategy: str = "merge_commit"
     close_source_branch: bool = True
+    #: With a merge queue: after this many hours still queued, warn once on the
+    #: pull request (the queue may be stuck or its status link gone).
+    queue_stale_hours: float = 6.0
 
 
 @dataclass
@@ -271,6 +274,10 @@ class Config:
         if self.owners.repository and self.owners.repository.count("/") != 1:
             raise ConfigError("owners.repository must be 'workspace/repo-slug', got '{}'".format(
                 self.owners.repository))
+        hours = self.merge.queue_stale_hours
+        if isinstance(hours, bool) or not isinstance(hours, (int, float)) or hours < 0:
+            raise ConfigError("merge.queue_stale_hours must be a number of hours, 0 or more "
+                              "(got {!r})".format(hours))
         if self.merge.strategy not in MERGE_STRATEGIES:
             raise ConfigError("merge.strategy must be one of {} (got '{}')".format(
                 ", ".join(MERGE_STRATEGIES), self.merge.strategy))
