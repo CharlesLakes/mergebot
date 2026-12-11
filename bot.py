@@ -26,7 +26,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional, Sequence
 
 import comments as render
@@ -54,6 +54,10 @@ ACTION_QUEUED = "queued"
 #: task-status values that mean "the queue is still working on it".
 QUEUE_PENDING = ("PENDING", "IN_PROGRESS", "QUEUED")
 QUEUE_SUCCESS = "SUCCESS"
+#: How far back to look for pull requests the merge queue merged. The queue
+#: merges on its own and the pull request leaves the open list, so the bot looks
+#: at the recently merged ones to close the ones it queued with its comment.
+QUEUE_MERGED_LOOKBACK_HOURS = 24
 
 _FRACTION_RE = re.compile(r"\.(\d+)(?=[+-]\d{2}:?\d{2}$|$)")
 
@@ -143,6 +147,10 @@ class Automerge:
         self.client = client
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._owners_cache: Dict[str, OwnershipEvaluator] = {}
+        #: Merged pull requests already decided (closed, or none of the bot's
+        #: business). With `watch` the same object runs every pass: without this,
+        #: every pass would read the comments of every recent merge again.
+        self._merged_seen: set = set()
 
     # -- entry points -----------------------------------------------------
 
@@ -157,18 +165,58 @@ class Automerge:
 
         decisions = []
         for pull_request in pull_requests:
-            try:
-                decisions.append(self.process(pull_request))
-            except BitbucketError as error:
-                LOG.error("PR #%s could not be processed: %s", pull_request.get("id"), error)
-                decisions.append(Decision(pr_id=pull_request.get("id", 0),
-                                          title=pull_request.get("title", ""),
-                                          action=ACTION_FAILED, blockers=[str(error)]))
+            decision = self._safe_process(pull_request)
+            if decision:
+                decisions.append(decision)
+        if not pr_ids:
+            decisions += self._close_recently_merged()
         return decisions
+
+    def _close_recently_merged(self) -> List[Decision]:
+        """Close the pull requests the merge queue merged. A courtesy: an error
+        here is logged and never turns the pass into a failure."""
+        closed = []
+        for pull_request in self._recently_merged():
+            pr_id = pull_request.get("id")
+            if pr_id in self._merged_seen:
+                continue
+            try:
+                decision = self.process(pull_request)
+            except BitbucketError as error:
+                LOG.warning("PR #%s (merged): could not check whether to close it: %s",
+                            pr_id, error)
+                continue
+            self._merged_seen.add(pr_id)
+            # Only the ones the bot actually closed are worth reporting: the
+            # rest of the recently merged pull requests are not news.
+            if decision.action == ACTION_MERGED:
+                closed.append(decision)
+        return closed
+
+    def _safe_process(self, pull_request: Dict) -> Optional[Decision]:
+        try:
+            return self.process(pull_request)
+        except BitbucketError as error:
+            LOG.error("PR #%s could not be processed: %s", pull_request.get("id"), error)
+            return Decision(pr_id=pull_request.get("id", 0),
+                            title=pull_request.get("title", ""),
+                            action=ACTION_FAILED, blockers=[str(error)])
+
+    def _recently_merged(self) -> List[Dict]:
+        branches = [target.branch for target in self.config.targets]
+        since = self.clock() - timedelta(hours=QUEUE_MERGED_LOOKBACK_HOURS)
+        try:
+            return self.client.list_recently_merged_pull_requests(branches, since)
+        except BitbucketError as error:
+            # Closing queued pull requests is a courtesy: it never blocks a pass.
+            LOG.warning("could not list recently merged pull requests: %s", error)
+            return []
 
     def process(self, pull_request: Dict) -> Decision:
         pr_id = pull_request["id"]
         title = pull_request.get("title", "")
+        if pull_request.get("state") == "MERGED":
+            return self._close_merged_by_queue(pull_request)
         # The list endpoint returns a trimmed payload; the merge decision needs
         # the full one (participants above all).
         if "participants" not in pull_request:
@@ -187,10 +235,13 @@ class Automerge:
         self._announce(journal, facts)
 
         merge_allowed = self.config.merge.enabled and not self.config.dry_run
+        will_merge = not blockers and merge_allowed
+        head = _head_of(pull_request)
+        queue_state = _queue_state(journal, head)
         if self.config.comments.status_summary:
             journal.upsert(render.KEY_STATUS,
-                           render.render_status(pull_request, facts,
-                                                will_merge=not blockers and merge_allowed))
+                           render.render_status(pull_request, facts, will_merge=will_merge,
+                                                queue=queue_state))
 
         decision = Decision(pr_id=pr_id, title=title, action=ACTION_WAITING,
                             blockers=blockers, facts=facts,
@@ -201,7 +252,63 @@ class Automerge:
             decision.blockers = ["everything is met; merge not performed ({})".format(
                 "dry run" if self.config.dry_run else "merge disabled in the configuration")]
             return decision
-        return self._merge(pull_request, journal, decision)
+        decision = self._merge(pull_request, journal, decision)
+        # The merge call may have queued the pull request (or the queue may have
+        # turned it down): the checklist must not keep saying "merging now".
+        new_state = (render.QUEUE_STATE_MERGED if decision.action == ACTION_MERGED
+                     else _queue_state(journal, head))
+        if self.config.comments.status_summary and new_state != queue_state:
+            journal.upsert(render.KEY_STATUS,
+                           render.render_status(pull_request, facts, will_merge=will_merge,
+                                                queue=new_state))
+            decision.comments_posted = list(journal.posted)
+        return decision
+
+    def _close_merged_by_queue(self, pull_request: Dict) -> Decision:
+        """Close, with the bot's comment, a pull request the merge queue merged.
+
+        Only pull requests the bot itself put in the queue (its "En la fila"
+        comment for the merged commit is there) and that it has not closed yet.
+        A pull request somebody merged by hand is none of its business.
+        """
+        pr_id = pull_request["id"]
+        title = pull_request.get("title", "")
+        # The same branch rules as an open pull request: only configured
+        # targets, never a branch that is merged by hand.
+        destination = ((pull_request.get("destination") or {}).get("branch") or {}).get("name")
+        manual = {branch.lower() for branch in self.config.manual_only_branches}
+        if (destination or "").lower() in manual or destination not in {
+                target.branch for target in self.config.targets}:
+            return Decision(pr_id=pr_id, title=title, action=ACTION_SKIPPED,
+                            blockers=["pull request is MERGED into `{}`".format(destination)])
+        journal = CommentJournal(self.client, pr_id, dry_run=self.config.dry_run,
+                                 namespace=self.config.bot.marker)
+        head = _head_of(pull_request)
+        final_status = render.render_status_merged_by_queue(pull_request)
+        status = journal.get(render.KEY_STATUS)
+        already_closed = journal.has(render.KEY_MERGED) or (
+            status is not None and final_status.strip() in status.raw)
+        reason = None
+        if not journal.has(render.queue_key(render.KEY_QUEUED, head)) or already_closed:
+            reason = "pull request is MERGED"
+        elif journal.has(render.queue_key(render.KEY_QUEUE_REJECTED, head)):
+            # The queue turned this commit down: whoever merged it, it was not
+            # the queue, and the bot will not say otherwise.
+            reason = "pull request is MERGED (the queue had rejected this commit)"
+        elif self.config.dry_run or not (self.config.comments.on_merge
+                                         or self.config.comments.status_summary):
+            reason = "merged by the merge queue; nothing to write ({})".format(
+                "dry run" if self.config.dry_run else "merge comments disabled")
+        if reason:
+            return Decision(pr_id=pr_id, title=title, action=ACTION_SKIPPED, blockers=[reason])
+
+        LOG.info("PR #%s was merged by the merge queue", pr_id)
+        if self.config.comments.on_merge:
+            journal.post_once(render.KEY_MERGED, render.render_merged_by_queue(pull_request))
+        if self.config.comments.status_summary:
+            journal.upsert(render.KEY_STATUS, final_status)
+        return Decision(pr_id=pr_id, title=title, action=ACTION_MERGED,
+                        comments_posted=list(journal.posted))
 
     # -- gates ------------------------------------------------------------
 
@@ -524,6 +631,15 @@ def _parse_time(value: Optional[str]) -> Optional[datetime]:
         LOG.warning("could not read the timestamp %r", value)
         return None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _queue_state(journal: CommentJournal, head: str) -> Optional[str]:
+    """Where `head` stands in the merge queue, according to the bot's comments."""
+    if journal.has(render.queue_key(render.KEY_QUEUE_REJECTED, head)):
+        return render.QUEUE_STATE_REJECTED
+    if journal.has(render.queue_key(render.KEY_QUEUED, head)):
+        return render.QUEUE_STATE_QUEUED
+    return None
 
 
 def _head_of(pull_request: Dict) -> str:
