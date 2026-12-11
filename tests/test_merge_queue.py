@@ -401,5 +401,285 @@ class MergeResponseCase(unittest.TestCase):
         self.assertEqual(self.client(FakeResponse(200, {})).task_status_prefix(7), STATUS_PREFIX)
 
 
+# -- cerrar las PRs que mergeó la fila (21-32) --------------------------------
+
+MERGE_COMMIT = "9f9f9f9f9f9f" + "0" * 28
+
+
+def merged_pull_request(state="MERGED", head=HEAD):
+    pr = pull_request(head)
+    pr["state"] = state
+    pr["merge_commit"] = {"hash": MERGE_COMMIT}
+    return pr
+
+
+class QueueClient(FakeClient):
+    """FakeClient que además lista PRs y sabe devolver una PR ya mergeada."""
+
+    def __init__(self, pr=None, open_prs=(), merged_prs=(), **kw):
+        super().__init__(**kw)
+        self.pr = pr
+        self.open_prs = list(open_prs)
+        self.merged_prs = list(merged_prs)
+        self.merged_queries = []
+
+    def get_pull_request(self, pr_id):
+        return self.pr if self.pr is not None else pull_request(self.head)
+
+    def list_open_pull_requests(self, branches):
+        return list(self.open_prs)
+
+    def list_recently_merged_pull_requests(self, branches, since):
+        self.merged_queries.append((list(branches), since))
+        return list(self.merged_prs)
+
+
+def status_text(client):
+    for comment in client.comments:
+        if render.key_of(comment["content"]["raw"]) == render.KEY_STATUS:
+            return comment["content"]["raw"]
+    return ""
+
+
+class MergedByQueueCase(unittest.TestCase):
+    def setUp(self):
+        self.base = {"bitbucket": {"workspace": "tw", "repository": "tw-odoo"}}
+
+    def bot(self, client, **extra):
+        return Automerge(Config.from_dict(dict(self.base, **extra)), client, clock=lambda: NOW)
+
+    def queued_comment(self):
+        return existing("queued:" + HEAD[:12], render.render_queued("develop", STATUS_URL))
+
+    # 21
+    def test_21_mergeada_por_la_fila_comenta_mergeado_una_vez(self):
+        client = QueueClient(comments=[self.queued_comment()])
+        decision = self.bot(client).process(merged_pull_request())
+        self.assertEqual(decision.action, ACTION_MERGED)
+        self.assertEqual(client.keys().count(render.KEY_MERGED), 1)
+        merged = [c for c in client.comments
+                  if render.key_of(c["content"]["raw"]) == render.KEY_MERGED][0]["content"]["raw"]
+        self.assertIn("develop", merged)
+        self.assertIn("fila de merge", merged)
+        self.assertIn(MERGE_COMMIT[:12], merged)
+        self.assertIn("fila de merge", status_text(client))
+        self.assertNotIn("Mergeando ahora", status_text(client))
+        self.assertEqual(client.merge_calls, 0)
+
+    # 22
+    def test_22_pasadas_siguientes_no_repiten(self):
+        client = QueueClient(comments=[self.queued_comment()])
+        bot = self.bot(client)
+        bot.process(merged_pull_request())
+        antes = len(client.comments)
+        segunda = bot.process(merged_pull_request())
+        self.assertEqual(len(client.comments), antes)
+        self.assertNotEqual(segunda.action, ACTION_MERGED)
+
+    # 23
+    def test_23_mergeada_a_mano_sin_fila_no_comenta(self):
+        client = QueueClient()
+        decision = self.bot(client).process(merged_pull_request())
+        self.assertEqual(client.comments, [])
+        self.assertNotEqual(decision.action, ACTION_MERGED)
+
+    # 24
+    def test_24_mergeada_por_el_bot_sin_fila_no_duplica(self):
+        client = QueueClient(comments=[existing(render.KEY_MERGED, "Mergeado en develop")])
+        self.bot(client).process(merged_pull_request())
+        self.assertEqual(len(client.comments), 1)
+
+    # 25
+    def test_25_declinada_con_fila_no_comenta_mergeado(self):
+        client = QueueClient(comments=[self.queued_comment()])
+        decision = self.bot(client).process(merged_pull_request(state="DECLINED"))
+        self.assertNotIn(render.KEY_MERGED, client.keys())
+        self.assertNotEqual(decision.action, ACTION_MERGED)
+
+    # 26
+    def test_26_dry_run_no_comenta(self):
+        client = QueueClient(comments=[self.queued_comment()])
+        self.bot(client, dry_run=True).process(merged_pull_request())
+        self.assertEqual(len(client.comments), 1)
+
+    # 27
+    def test_27_on_merge_desactivado_no_comenta_mergeado(self):
+        client = QueueClient(comments=[self.queued_comment()])
+        self.bot(client, comments={"on_merge": False}).process(merged_pull_request())
+        self.assertNotIn(render.KEY_MERGED, client.keys())
+
+    # 28
+    def test_28_run_procesa_abiertas_y_mergeadas_recientes(self):
+        client = QueueClient(merged_prs=[merged_pull_request()], comments=[self.queued_comment()])
+        decisions = self.bot(client).run()
+        self.assertEqual([d.action for d in decisions], [ACTION_MERGED])
+        branches, since = client.merged_queries[0]
+        self.assertEqual(branches, ["develop"])
+        self.assertEqual(since, NOW - timedelta(hours=24))
+        # con --pr de una PR que ya mergeó la fila, la cierra igual
+        client = QueueClient(pr=merged_pull_request(), comments=[self.queued_comment()])
+        self.assertEqual([d.action for d in self.bot(client).run([7])], [ACTION_MERGED])
+        self.assertEqual(client.merged_queries, [], "Con --pr no lista nada más.")
+
+    # 30
+    def test_30_checklist_en_la_fila(self):
+        client = QueueClient(task={"task_status": "PENDING"}, comments=[self.queued_comment()])
+        self.run_process(client)
+        self.assertIn("En la fila de merge", status_text(client))
+        self.assertNotIn("Mergeando ahora", status_text(client))
+
+    # 31
+    def test_31_checklist_en_la_misma_pasada_que_entra(self):
+        client = QueueClient(merge=MergeResult(queued=True, status_url=STATUS_URL))
+        self.run_process(client)
+        self.assertIn("queued:" + HEAD[:12], client.keys())
+        self.assertIn("En la fila de merge", status_text(client))
+        self.assertNotIn("Mergeando ahora", status_text(client))
+
+    # 32
+    def test_32_checklist_rechazada_por_la_fila(self):
+        client = QueueClient(comments=[self.queued_comment(),
+                                       existing("queue-rejected:" + HEAD[:12], "rechazada")])
+        self.run_process(client)
+        self.assertIn("La fila rechazó este commit", status_text(client))
+        self.assertNotIn("Mergeando ahora", status_text(client))
+
+    def run_process(self, client):
+        bot = self.bot(client)
+        facts = GateFacts(
+            target=bot.config.targets[0],
+            pipeline=PipelineStatus(state=STATE_SUCCESS, commit=HEAD),
+            report=OwnershipReport(requirements=[], author={}, approvers=[]),
+            approvals_counted=1)
+        with mock.patch.object(Automerge, "_gather", return_value=facts):
+            return bot.process(pull_request())
+
+
+class CapturingSession(FakeSession):
+    def __init__(self, response):
+        super().__init__(response)
+        self.calls = []
+
+    def request(self, method, url, **kwargs):
+        self.calls.append((method, url, kwargs))
+        return self.response
+
+
+class MergedListCase(unittest.TestCase):
+    # 29
+    def test_29_consulta_de_mergeadas_recientes(self):
+        session = CapturingSession(FakeResponse(200, {"values": [{"id": 616}]}))
+        client = BitbucketClient("tw", "tw-odoo", BASE, session=session)
+        prs = client.list_recently_merged_pull_requests(["develop"], NOW - timedelta(hours=24))
+        self.assertEqual([pr["id"] for pr in prs], [616])
+        query = session.calls[0][2]["params"]["q"]
+        self.assertIn('state="MERGED"', query)
+        self.assertIn('destination.branch.name="develop"', query)
+        self.assertIn("updated_on >= 2026-12-09T12:00:00", query)
+
+
+# -- arreglos del /code-review (33-40) ---------------------------------------
+
+class CountingClient(QueueClient):
+    """QueueClient que cuenta las lecturas de comentarios y puede fallar en una PR."""
+
+    def __init__(self, fail_pr=None, **kw):
+        super().__init__(**kw)
+        self.fail_pr = fail_pr
+        self.comment_reads = []
+
+    def list_comments(self, pr_id):
+        self.comment_reads.append(pr_id)
+        if pr_id == self.fail_pr:
+            raise BitbucketError("boom", status=500)
+        return super().list_comments(pr_id)
+
+
+class ReviewFixesCase(unittest.TestCase):
+    setUp = MergedByQueueCase.setUp
+    bot = MergedByQueueCase.bot
+    queued_comment = MergedByQueueCase.queued_comment
+    run_process = MergedByQueueCase.run_process
+
+    # 33
+    def test_33_success_con_la_pr_abierta_deja_checklist_mergeado(self):
+        client = QueueClient(task={"task_status": "SUCCESS"}, comments=[self.queued_comment()])
+        decision = self.run_process(client)
+        self.assertEqual(decision.action, ACTION_MERGED)
+        self.assertIn("Mergeado en `develop`", status_text(client))
+        self.assertNotIn("En la fila de merge", status_text(client))
+
+    # 34
+    def test_34_error_en_una_mergeada_no_falla_la_pasada(self):
+        otra = merged_pull_request()
+        otra["id"] = 8
+        client = CountingClient(fail_pr=8, merged_prs=[otra, merged_pull_request()],
+                                comments=[self.queued_comment()])
+        decisions = self.bot(client).run()
+        self.assertEqual([(d.pr_id, d.action) for d in decisions], [(7, ACTION_MERGED)])
+        self.assertNotIn(ACTION_FAILED, [d.action for d in decisions])
+
+    # 35
+    def test_35_rechazada_y_mergeada_a_mano_no_comenta(self):
+        client = QueueClient(comments=[self.queued_comment(),
+                                       existing("queue-rejected:" + HEAD[:12], "rechazada")])
+        decision = self.bot(client).process(merged_pull_request())
+        self.assertEqual(len(client.comments), 2)
+        self.assertNotEqual(decision.action, ACTION_MERGED)
+        self.assertNotIn("tests pasaron", render.render_merged_by_queue(merged_pull_request()))
+
+    # 36
+    def test_36_sin_comentarios_o_en_seco_es_omitida(self):
+        for extra in ({"comments": {"on_merge": False, "status_summary": False}},
+                      {"dry_run": True}):
+            client = QueueClient(comments=[self.queued_comment()])
+            bot = self.bot(client, **extra)
+            for _ in range(2):
+                self.assertNotEqual(bot.process(merged_pull_request()).action, ACTION_MERGED,
+                                    repr(extra))
+
+    # 38
+    def test_38_watch_no_relee_una_mergeada_ya_decidida(self):
+        client = CountingClient(merged_prs=[merged_pull_request()])  # mergeada a mano
+        bot = self.bot(client)
+        bot.run()
+        bot.run()
+        self.assertEqual(client.comment_reads.count(7), 1)
+
+    # 39
+    def test_39_mergeada_a_rama_manual_o_ajena_no_comenta(self):
+        for destino in ("main", "feature/otra"):
+            pr = merged_pull_request()
+            pr["destination"] = {"branch": {"name": destino}}
+            client = QueueClient(comments=[self.queued_comment()])
+            self.bot(client).process(pr)
+            self.assertEqual(len(client.comments), 1, destino)
+
+    # 40
+    def test_40_en_la_fila_con_requisito_pendiente_muestra_pendientes(self):
+        client = QueueClient(task={"task_status": "PENDING"}, comments=[self.queued_comment()])
+        bot = self.bot(client)
+        facts = GateFacts(
+            target=bot.config.targets[0],
+            pipeline=PipelineStatus(state=STATE_SUCCESS, commit=HEAD),
+            report=OwnershipReport(requirements=[], author={}, approvers=[]),
+            approvals_counted=0)
+        with mock.patch.object(Automerge, "_gather", return_value=facts):
+            bot.process(pull_request())
+        self.assertNotIn("En la fila de merge", status_text(client))
+        self.assertIn("Todavía no mergeo", status_text(client))
+
+
+class EscapeCase(unittest.TestCase):
+    # 37
+    def test_37_rama_con_comillas_va_escapada(self):
+        session = CapturingSession(FakeResponse(200, {"values": []}))
+        client = BitbucketClient("tw", "tw-odoo", BASE, session=session)
+        client.list_recently_merged_pull_requests(['rel"x'], NOW)
+        client.list_open_pull_requests(['rel"x'])
+        for call in session.calls:
+            self.assertIn('destination.branch.name="rel\\"x"', call[2]["params"]["q"])
+
+
 if __name__ == "__main__":
     unittest.main()

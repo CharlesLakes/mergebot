@@ -48,6 +48,11 @@ KEY_QUEUE_REJECTED = "queue-rejected"
 KEY_QUEUE_STALE = "queue-stale"
 KEY_QUEUE_RETRIED = "queue-retried"
 
+#: Where a pull request stands in the merge queue, for the checklist footer.
+QUEUE_STATE_QUEUED = "queued"
+QUEUE_STATE_REJECTED = "rejected"
+QUEUE_STATE_MERGED = "merged"
+
 #: Where the queued comment keeps the task-status link, so the next pass can
 #: follow the queue without any storage of its own.
 _QUEUE_URL_RE = re.compile(r"<!--\s*queue-status-url:\s*(\S+)\s*-->")
@@ -214,7 +219,8 @@ def render_pipeline_green(status: PipelineStatus) -> str:
             "están en verde.\n\n{}".format(status.commit[:12], runs))
 
 
-def render_status(pull_request: Dict, facts, will_merge: bool) -> str:
+def render_status(pull_request: Dict, facts, will_merge: bool,
+                  queue: Optional[str] = None) -> str:
     """The live checklist, edited in place on every pass.
 
     The heading names the job and not the bot: Bitbucket already prints the
@@ -272,9 +278,40 @@ def render_status(pull_request: Dict, facts, will_merge: bool) -> str:
                       "Si alguna es de un dueño, agrégalo a `identity.map` en la configuración "
                       "del bot.".format(names)]
 
-    lines += ["", "**Mergeando ahora.**" if will_merge
-              else "Todavía no mergeo — falta lo que aparece como pendiente arriba."]
+    branch = ((pull_request.get("destination") or {}).get("branch") or {}).get("name", "")
+    # The queue footers only make sense when everything above is met: with a
+    # requirement pending again, the pending footer is the true one.
+    if queue == QUEUE_STATE_MERGED:
+        footer = "**Mergeado en `{}`.**".format(branch)
+    elif will_merge and queue == QUEUE_STATE_QUEUED:
+        footer = ("**En la fila de merge:** Bitbucket la mergea cuando pasen los tests sobre "
+                  "`{}` más este cambio.".format(branch))
+    elif will_merge and queue == QUEUE_STATE_REJECTED:
+        footer = "**La fila rechazó este commit;** esperando un commit nuevo."
+    elif will_merge:
+        footer = "**Mergeando ahora.**"
+    else:
+        footer = "Todavía no mergeo — falta lo que aparece como pendiente arriba."
+    lines += ["", footer]
     return "\n".join(lines)
+
+
+def _merge_commit(pull_request: Dict) -> str:
+    return ((pull_request.get("merge_commit") or {}).get("hash") or "")[:12]
+
+
+def render_merged_by_queue(pull_request: Dict) -> str:
+    branch = ((pull_request.get("destination") or {}).get("branch") or {}).get("name", "")
+    commit = _merge_commit(pull_request)
+    return ("**Mergeado en `{}`.** El pull request había entrado a la fila de merge{}.".format(
+        branch, " (commit del merge `{}`)".format(commit) if commit else ""))
+
+
+def render_status_merged_by_queue(pull_request: Dict) -> str:
+    branch = ((pull_request.get("destination") or {}).get("branch") or {}).get("name", "")
+    commit = _merge_commit(pull_request)
+    return "## Estado del automerge\n\n**Mergeado en `{}`** (venía de la fila de merge){}.".format(
+        branch, " (commit `{}`)".format(commit) if commit else "")
 
 
 def _pending_detail(requirement: Requirement) -> str:

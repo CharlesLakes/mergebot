@@ -239,6 +239,7 @@ As a Bitbucket scheduled pipeline, by adding a `custom:` entry to the merged rep
 | **Mergeado en `<rama>`** | On merge, with a summary of what was satisfied. |
 | **El automerge falló** | When everything was satisfied but Bitbucket refused the merge (conflict, branch restriction). |
 | **En la fila de merge** | With a merge queue on the destination branch: the merge call only queued the pull request (HTTP 202). Once per commit. |
+| **Mergeado en `<rama>`. El pull request había entrado a la fila de merge** | The queue merged a pull request the bot had queued. Found among the pull requests merged in the last 24 hours. Once. |
 | **La fila de merge rechazó este pull request** | The queue dropped it (tests failed on top of the destination branch). Once per commit; that commit is **not queued again**, a new commit is. |
 | **Sigue en la fila de merge después de N horas** | Still queued after `merge.queue_stale_hours` (default 6). Once per commit. |
 | **Vuelvo a pedir el merge una vez** | Past `queue_stale_hours` the queue status still could not be read (no link, or it stopped answering): merge is called once more for that commit to get a fresh link. Once per commit. |
@@ -269,6 +270,20 @@ merges it itself, or drops it. The bot follows it per commit, with its comments 
   `queue_stale_hours`, merge is called **once** more for that commit to get a fresh link;
 - a rejected commit is left alone, so an open and still green pull request is not re-queued
   every pass; a new commit starts over.
+
+- the queue merges on its own, and a merged pull request leaves the open list before the bot
+  sees `SUCCESS`. So every pass also lists the pull requests merged into the targets in the last
+  24 hours and, for the ones it queued (its *En la fila* comment for the merged commit) and has
+  not closed yet, comments *Mergeado en `<rama>`* and leaves the checklist in its final state.
+  It leaves alone pull requests merged by hand without the bot, commits the queue had rejected,
+  branches that are not targets or are manual-only, and writes nothing in a dry run. With
+  `watch`, each merged pull request is checked once per process, and an error there is only
+  logged: it never fails the pass. Limitation: if the bot is stopped for more than 24 hours,
+  the pull requests the queue merged meanwhile are not closed (nothing else is affected);
+- while a pull request is queued and everything is still met, the checklist footer says
+  *En la fila de merge* (not *Mergeando ahora*); when the queue turned the commit down, *La fila
+  rechazó este commit*; once merged, *Mergeado en `<rama>`*. If a requirement is pending again,
+  the footer is the usual pending one.
 
 Known limitation: the bot trusts any comment carrying its marker, whoever wrote it. Checking
 the comment's author against the bot account is a pending improvement.

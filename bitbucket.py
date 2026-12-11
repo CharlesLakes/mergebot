@@ -11,6 +11,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import quote
 
@@ -132,9 +133,26 @@ class BitbucketClient:
     def list_open_pull_requests(self, target_branches: Optional[Sequence[str]] = None) -> List[Dict]:
         params: Dict[str, Any] = {"state": "OPEN", "pagelen": 50}
         if target_branches:
-            destinations = " OR ".join('destination.branch.name="{}"'.format(branch)
+            destinations = " OR ".join('destination.branch.name="{}"'.format(_bbql(branch))
                                        for branch in target_branches)
             params["q"] = 'state="OPEN" AND ({})'.format(destinations)
+        return list(self.paginate("{}/pullrequests".format(self.repo_path), params=params))
+
+    def list_recently_merged_pull_requests(self, target_branches: Sequence[str],
+                                           since: "datetime") -> List[Dict]:
+        """Pull requests into `target_branches` merged (last updated) since `since`.
+
+        With a merge queue, the queue -- not the bot -- performs the merge, and a
+        merged pull request no longer shows up among the open ones. This is how
+        the bot finds the ones it queued, to close them with its comment.
+        """
+        moment = since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        destinations = " OR ".join('destination.branch.name="{}"'.format(_bbql(branch))
+                                   for branch in target_branches)
+        params: Dict[str, Any] = {
+            "state": "MERGED", "pagelen": 50, "sort": "-updated_on",
+            "q": 'state="MERGED" AND updated_on >= {} AND ({})'.format(moment, destinations),
+        }
         return list(self.paginate("{}/pullrequests".format(self.repo_path), params=params))
 
     def get_diffstat(self, pr_id: int) -> Tuple[List[str], Optional[int]]:
@@ -325,3 +343,8 @@ def _json_or_none(response: requests.Response) -> Any:
         return response.json()
     except (ValueError, json.JSONDecodeError):
         return None
+
+
+def _bbql(value: str) -> str:
+    """A value ready to go between double quotes in a Bitbucket query (`q`)."""
+    return str(value).replace("\\", "\\\\").replace('"', '\\"')
